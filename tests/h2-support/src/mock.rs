@@ -10,6 +10,7 @@ use futures::{ready, Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::assert::assert_frame_eq;
+use std::io::IoSlice;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -57,6 +58,15 @@ struct Inner {
 
     /// Trigger an `UnexpectedEof` error on read
     unexpected_eof: bool,
+
+    /// Whether the mock reports supporting vectored writes.
+    vectored: bool,
+
+    /// Lengths that successive writes are cut to, in turn; none if empty.
+    write_lens: Vec<usize>,
+
+    /// Number of writes accepted so far.
+    writes: usize,
 }
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -68,6 +78,16 @@ pub fn new() -> (Mock, Handle) {
 
 /// Create a new mock and handle allowing up to `cap` bytes to be written.
 pub fn new_with_write_capacity(cap: usize) -> (Mock, Handle) {
+    new_inner(cap, false, Vec::new())
+}
+
+/// Create a new mock and handle with vectored writes, cutting successive
+/// writes to each of `write_lens` in turn.
+pub fn new_vectored(write_lens: &[usize]) -> (Mock, Handle) {
+    new_inner(usize::MAX, true, write_lens.to_vec())
+}
+
+fn new_inner(cap: usize, vectored: bool, write_lens: Vec<usize>) -> (Mock, Handle) {
     let inner = Arc::new(Mutex::new(Inner {
         rx: vec![],
         rx_task: None,
@@ -77,6 +97,9 @@ pub fn new_with_write_capacity(cap: usize) -> (Mock, Handle) {
         tx_rem_task: None,
         closed: false,
         unexpected_eof: false,
+        vectored,
+        write_lens,
+        writes: 0,
     }));
 
     let mock = Mock {
@@ -276,6 +299,21 @@ impl Handle {
         .await;
     }
 
+    /// Allow up to `cap` bytes to be written.
+    pub fn set_write_capacity(&mut self, cap: usize) {
+        let mut i = self.codec.get_mut().inner.lock().unwrap();
+        i.tx_rem = cap;
+
+        if let Some(task) = i.tx_rem_task.take() {
+            task.wake();
+        }
+    }
+
+    /// Number of writes made to the mock so far.
+    pub fn writes(&mut self) -> usize {
+        self.codec.get_mut().inner.lock().unwrap().writes
+    }
+
     pub async fn unbounded_bytes(&mut self) {
         let mut i = self.codec.get_mut().inner.lock().unwrap();
         i.tx_rem = usize::MAX;
@@ -385,12 +423,27 @@ impl AsyncWrite for Mock {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut buf: &[u8],
+        buf: &[u8],
+    ) -> Poll<Result<usize, io::Error>> {
+        self.poll_write_vectored(cx, &[IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
     ) -> Poll<Result<usize, io::Error>> {
         let mut me = self.pipe.inner.lock().unwrap();
 
+        // Without vectored writes, only the first buffer is written.
+        let bufs = match bufs.iter().position(|buf| !buf.is_empty()) {
+            Some(i) if !me.vectored => &bufs[i..=i],
+            _ => bufs,
+        };
+        let len = bufs.iter().map(|buf| buf.len()).sum();
+
         if me.closed {
-            return Poll::Ready(Ok(buf.len()));
+            return Poll::Ready(Ok(len));
         }
 
         if me.tx_rem == 0 {
@@ -398,18 +451,30 @@ impl AsyncWrite for Mock {
             return Poll::Pending;
         }
 
-        if buf.len() > me.tx_rem {
-            buf = &buf[..me.tx_rem];
+        let mut rem = cmp::min(len, me.tx_rem);
+        if !me.write_lens.is_empty() {
+            let write_len = me.write_lens[me.writes % me.write_lens.len()];
+            rem = cmp::min(rem, write_len);
         }
+        let n = rem;
 
-        me.tx.extend(buf);
-        me.tx_rem -= buf.len();
+        for buf in bufs {
+            let len = cmp::min(rem, buf.len());
+            me.tx.extend(&buf[..len]);
+            rem -= len;
+        }
+        me.tx_rem -= n;
+        me.writes += 1;
 
         if let Some(task) = me.tx_task.take() {
             task.wake();
         }
 
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(n))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.pipe.inner.lock().unwrap().vectored
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {

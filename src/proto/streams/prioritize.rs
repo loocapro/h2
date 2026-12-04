@@ -74,6 +74,9 @@ pub(crate) struct Prioritized<B> {
 
     end_of_stream: bool,
 
+    // Bytes of `inner` chained behind its first frame
+    chained: usize,
+
     // The stream that this is associated with
     stream: store::Key,
 }
@@ -519,8 +522,10 @@ impl Prioritize {
         // Reclaim any frame that has previously been written
         self.reclaim_frame(buffer, store, dst);
 
-        // The max frame length
+        // The max frame length, and the max DATA payload the codec splits
+        // into frames written at once
         let max_frame_len = dst.max_send_frame_size();
+        let max_data_len = dst.max_send_data_len();
 
         tracing::trace!("buffer_pending");
 
@@ -534,7 +539,7 @@ impl Prioritize {
                 self.try_assign_capacity(&mut stream);
             }
 
-            match self.pop_frame(buffer, store, max_frame_len, counts) {
+            match self.pop_frame(buffer, store, max_frame_len, max_data_len, counts) {
                 Some(frame) => {
                     tracing::trace!(?frame, "writing");
 
@@ -613,6 +618,7 @@ impl Prioritize {
 
         let mut eos = false;
         let key = frame.payload().stream;
+        let chained = frame.payload().chained;
 
         match mem::replace(&mut self.in_flight_data_frame, InFlightData::Nothing) {
             InFlightData::Nothing => panic!("wasn't expecting a frame to reclaim"),
@@ -622,6 +628,14 @@ impl Prioritize {
             }
             InFlightData::DataFrame(k) => {
                 debug_assert_eq!(k, key);
+            }
+        }
+
+        if chained > 0 {
+            // The stream may have been released once its last frame was
+            // handed to the codec.
+            if let Some(mut stream) = store.find_mut(&frame.stream_id()) {
+                stream.release_chained_send_data(self.max_buffer_size);
             }
         }
 
@@ -674,6 +688,7 @@ impl Prioritize {
         }
 
         stream.buffered_send_data = 0;
+        stream.chained_send_data = 0;
         stream.requested_send_capacity = 0;
         if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
             if stream.key() == key {
@@ -702,7 +717,8 @@ impl Prioritize {
         &mut self,
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
-        max_len: usize,
+        max_frame_len: usize,
+        max_data_len: usize,
         counts: &mut Counts,
     ) -> Option<Frame<Prioritized<B>>>
     where
@@ -772,7 +788,14 @@ impl Prioritize {
                         continue;
                     }
 
-                    // Only send up to the max frame length
+                    // Only send up to the max frame length, unless no other
+                    // stream waits to send: then send as many frames as the
+                    // codec writes at once.
+                    let max_len = if self.pending_send.is_empty() {
+                        max_data_len
+                    } else {
+                        max_frame_len
+                    };
                     let len = cmp::min(sz, max_len);
 
                     // Only send up to the stream's window capacity
@@ -791,6 +814,9 @@ impl Prioritize {
                     }
 
                     tracing::trace!(len, "sending data frame");
+
+                    let chained = (len as usize).saturating_sub(max_frame_len);
+                    stream.chained_send_data = chained;
 
                     // Update the flow control
                     tracing::trace_span!("updating stream flow").in_scope(|| {
@@ -825,6 +851,7 @@ impl Prioritize {
                     Frame::Data(frame.map(|buf| Prioritized {
                         inner: buf.take(len),
                         end_of_stream: eos,
+                        chained,
                         stream: stream.key(),
                     }))
                 }
@@ -940,6 +967,7 @@ impl<B: Buf> fmt::Debug for Prioritized<B> {
         fmt.debug_struct("Prioritized")
             .field("remaining", &self.inner.get_ref().remaining())
             .field("end_of_stream", &self.end_of_stream)
+            .field("chained", &self.chained)
             .field("stream", &self.stream)
             .finish()
     }
