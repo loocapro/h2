@@ -74,6 +74,8 @@ pub(crate) struct Prioritized<B> {
 
     end_of_stream: bool,
 
+    chained: usize,
+
     // The stream that this is associated with
     stream: store::Key,
 }
@@ -521,6 +523,7 @@ impl Prioritize {
 
         // The max frame length
         let max_frame_len = dst.max_send_frame_size();
+        let max_data_len = dst.max_send_data_len();
 
         tracing::trace!("buffer_pending");
 
@@ -534,7 +537,7 @@ impl Prioritize {
                 self.try_assign_capacity(&mut stream);
             }
 
-            match self.pop_frame(buffer, store, max_frame_len, counts) {
+            match self.pop_frame(buffer, store, max_frame_len, max_data_len, counts) {
                 Some(frame) => {
                     tracing::trace!(?frame, "writing");
 
@@ -625,6 +628,12 @@ impl Prioritize {
             }
         }
 
+        if frame.payload().chained > 0 {
+            if let Some(mut stream) = store.find_mut(&frame.stream_id()) {
+                stream.release_chained_send_data(self.max_buffer_size);
+            }
+        }
+
         let mut frame = frame.map(|prioritized| {
             // TODO: Ensure fully written
             eos = prioritized.end_of_stream;
@@ -674,6 +683,7 @@ impl Prioritize {
         }
 
         stream.buffered_send_data = 0;
+        stream.chained_send_data = 0;
         stream.requested_send_capacity = 0;
         if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
             if stream.key() == key {
@@ -702,7 +712,8 @@ impl Prioritize {
         &mut self,
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
-        max_len: usize,
+        max_frame_len: usize,
+        max_data_len: usize,
         counts: &mut Counts,
     ) -> Option<Frame<Prioritized<B>>>
     where
@@ -773,6 +784,11 @@ impl Prioritize {
                     }
 
                     // Only send up to the max frame length
+                    let max_len = if self.pending_send.is_empty() {
+                        max_data_len
+                    } else {
+                        max_frame_len
+                    };
                     let len = cmp::min(sz, max_len);
 
                     // Only send up to the stream's window capacity
@@ -791,6 +807,9 @@ impl Prioritize {
                     }
 
                     tracing::trace!(len, "sending data frame");
+
+                    let chained = (len as usize).saturating_sub(max_frame_len);
+                    stream.chained_send_data = chained;
 
                     // Update the flow control
                     tracing::trace_span!("updating stream flow").in_scope(|| {
@@ -825,6 +844,7 @@ impl Prioritize {
                     Frame::Data(frame.map(|buf| Prioritized {
                         inner: buf.take(len),
                         end_of_stream: eos,
+                        chained,
                         stream: stream.key(),
                     }))
                 }

@@ -10,6 +10,7 @@ use futures::{ready, Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::assert::assert_frame_eq;
+use std::io::IoSlice;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -57,6 +58,9 @@ struct Inner {
 
     /// Trigger an `UnexpectedEof` error on read
     unexpected_eof: bool,
+
+    vectored: bool,
+    writes: usize,
 }
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -77,6 +81,8 @@ pub fn new_with_write_capacity(cap: usize) -> (Mock, Handle) {
         tx_rem_task: None,
         closed: false,
         unexpected_eof: false,
+        vectored: false,
+        writes: 0,
     }));
 
     let mock = Mock {
@@ -89,6 +95,12 @@ pub fn new_with_write_capacity(cap: usize) -> (Mock, Handle) {
         codec: h2::Codec::new(Pipe { inner }),
     };
 
+    (mock, handle)
+}
+
+pub fn new_vectored() -> (Mock, Handle) {
+    let (mock, handle) = new();
+    mock.pipe.inner.lock().unwrap().vectored = true;
     (mock, handle)
 }
 
@@ -276,6 +288,14 @@ impl Handle {
         .await;
     }
 
+    pub fn pause_writes(&mut self) {
+        self.codec.get_mut().inner.lock().unwrap().tx_rem = 0;
+    }
+
+    pub fn writes(&mut self) -> usize {
+        self.codec.get_mut().inner.lock().unwrap().writes
+    }
+
     pub async fn unbounded_bytes(&mut self) {
         let mut i = self.codec.get_mut().inner.lock().unwrap();
         i.tx_rem = usize::MAX;
@@ -385,12 +405,22 @@ impl AsyncWrite for Mock {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut buf: &[u8],
+        buf: &[u8],
+    ) -> Poll<Result<usize, io::Error>> {
+        self.poll_write_vectored(cx, &[IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
     ) -> Poll<Result<usize, io::Error>> {
         let mut me = self.pipe.inner.lock().unwrap();
 
+        let len = bufs.iter().map(|buf| buf.len()).sum();
+
         if me.closed {
-            return Poll::Ready(Ok(buf.len()));
+            return Poll::Ready(Ok(len));
         }
 
         if me.tx_rem == 0 {
@@ -398,18 +428,26 @@ impl AsyncWrite for Mock {
             return Poll::Pending;
         }
 
-        if buf.len() > me.tx_rem {
-            buf = &buf[..me.tx_rem];
-        }
+        let n = cmp::min(len, me.tx_rem);
+        let mut rem = n;
 
-        me.tx.extend(buf);
-        me.tx_rem -= buf.len();
+        for buf in bufs {
+            let len = cmp::min(rem, buf.len());
+            me.tx.extend(&buf[..len]);
+            rem -= len;
+        }
+        me.tx_rem -= n;
+        me.writes += 1;
 
         if let Some(task) = me.tx_task.take() {
             task.wake();
         }
 
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(n))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.pipe.inner.lock().unwrap().vectored
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {

@@ -48,6 +48,8 @@ pub(super) struct Stream {
     /// TODO: Technically this could be greater than the window size...
     pub buffered_send_data: usize,
 
+    pub chained_send_data: usize,
+
     /// Task tracking additional send capacity (i.e. window updates).
     send_task: Option<Waker>,
 
@@ -176,6 +178,7 @@ impl Stream {
             send_flow,
             requested_send_capacity: 0,
             buffered_send_data: 0,
+            chained_send_data: 0,
             send_task: None,
             pending_send: buffer::Deque::new(),
             is_pending_send_capacity: false,
@@ -282,8 +285,18 @@ impl Stream {
     pub fn capacity(&self, max_buffer_size: usize) -> WindowSize {
         let available = self.send_flow.available().as_size() as usize;
         let buffered = self.buffered_send_data;
+        let max_buffer_size = max_buffer_size.saturating_sub(self.chained_send_data);
 
         available.min(max_buffer_size).saturating_sub(buffered) as WindowSize
+    }
+
+    pub fn release_chained_send_data(&mut self, max_buffer_size: usize) {
+        let prev_capacity = self.capacity(max_buffer_size);
+        self.chained_send_data = 0;
+
+        if prev_capacity < self.capacity(max_buffer_size) {
+            self.notify_capacity();
+        }
     }
 
     pub fn assign_capacity(&mut self, capacity: WindowSize, max_buffer_size: usize) {
@@ -409,6 +422,7 @@ impl fmt::Debug for Stream {
             .field("send_flow", &self.send_flow)
             .field("requested_send_capacity", &self.requested_send_capacity)
             .field("buffered_send_data", &self.buffered_send_data)
+            .field("chained_send_data", &self.chained_send_data)
             .h2_field_some("send_task", &self.send_task.as_ref().map(|_| ()))
             .h2_field_if_then(
                 "pending_send",
