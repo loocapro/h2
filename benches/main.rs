@@ -9,11 +9,17 @@ use http::Request;
 use std::{
     error::Error,
     future::Future,
+    io::{self, IoSlice},
     pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 const NUM_REQUESTS_TO_SEND: usize = 100_000;
@@ -24,6 +30,10 @@ const WRITE_CONTENTION_WINDOW: u32 = 16 * 1024 * 1024;
 const WRITE_CONTENTION_MAX_FRAME_SIZE: u32 = 64 * 1024;
 const WRITE_CONTENTION_MAX_SEND_BUFFER: usize = 8 * 1024 * 1024;
 const WRITE_CONTENTION_WORKER_THREADS: usize = 4;
+const LARGE_BODY_SIZE: usize = 1024 * 1024;
+const LARGE_BODY_CONNECTIONS: usize = 8;
+const LARGE_BODY_REQUESTS_PER_CONNECTION: usize = 64;
+const LARGE_BODY_WINDOW: u32 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct WriteContentionConfig {
@@ -314,6 +324,181 @@ impl Future for Capacity<'_> {
     }
 }
 
+fn large_body_benchmark() {
+    let size = env_usize("H2_LARGE_BODY_SIZE", LARGE_BODY_SIZE);
+    let connections = env_usize("H2_LARGE_BODY_CONNECTIONS", LARGE_BODY_CONNECTIONS);
+    let requests = env_usize(
+        "H2_LARGE_BODY_REQUESTS_PER_CONNECTION",
+        LARGE_BODY_REQUESTS_PER_CONNECTION,
+    );
+    let bodies = (connections * requests) as f64;
+    println!("H2 large body: {connections} connections x {requests} requests x {size}B");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = {
+        let writes = writes.clone();
+        let body = Bytes::from(vec![b'x'; size]);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let cpu_start = thread_cpu_time();
+            rt.spawn(serve_large_bodies(listener, body, writes));
+            rt.block_on(stop_rx).unwrap();
+            Some(thread_cpu_time()? - cpu_start?)
+        })
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    rt.block_on(async {
+        let clients: Vec<_> = (0..connections)
+            .map(|_| tokio::spawn(fetch_large_bodies(addr, requests, size)))
+            .collect();
+        for client in clients {
+            client.await.unwrap();
+        }
+    });
+    let elapsed = started.elapsed();
+    stop_tx.send(()).unwrap();
+    let server_cpu = server.join().unwrap();
+
+    println!("Overall: {}ms.", elapsed.as_millis());
+    println!(
+        "Server writes per body: {:.1}",
+        writes.load(Ordering::Relaxed) as f64 / bodies
+    );
+    if let Some(cpu) = server_cpu {
+        println!(
+            "Server CPU per body: {:.1}us",
+            cpu.as_secs_f64() * 1e6 / bodies
+        );
+    }
+}
+
+async fn serve_large_bodies(
+    listener: std::net::TcpListener,
+    body: Bytes,
+    writes: Arc<AtomicUsize>,
+) {
+    let listener = TcpListener::from_std(listener).unwrap();
+    loop {
+        let (io, _) = listener.accept().await.unwrap();
+        io.set_nodelay(true).unwrap();
+        let io = CountWrites {
+            io,
+            writes: writes.clone(),
+        };
+        let body = body.clone();
+        tokio::spawn(async move {
+            let mut connection = server::handshake(io).await.unwrap();
+            while let Some(result) = connection.accept().await {
+                let (_, mut respond) = result.unwrap();
+                let response = http::Response::new(());
+                let mut send = respond.send_response(response, false).unwrap();
+                send.send_data(body.clone(), true).unwrap();
+            }
+        });
+    }
+}
+
+async fn fetch_large_bodies(addr: std::net::SocketAddr, requests: usize, size: usize) {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let (mut client, h2) = client::Builder::new()
+        .initial_window_size(LARGE_BODY_WINDOW)
+        .initial_connection_window_size(LARGE_BODY_WINDOW)
+        .handshake::<_, Bytes>(tcp)
+        .await
+        .unwrap();
+    tokio::spawn(async move { h2.await.unwrap() });
+
+    for _ in 0..requests {
+        client = client.ready().await.unwrap();
+        let (response, _) = client.send_request(Request::new(()), true).unwrap();
+        let mut body = response.await.unwrap().into_body();
+        let mut received = 0;
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            received += chunk.len();
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        assert_eq!(received, size);
+    }
+}
+
+struct CountWrites {
+    io: TcpStream,
+    writes: Arc<AtomicUsize>,
+}
+
+impl CountWrites {
+    fn count<T>(&self, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if poll.is_ready() {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl AsyncRead for CountWrites {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CountWrites {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.count(poll)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.count(poll)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+fn thread_cpu_time() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = stat.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
 fn main() {
     let _ = env_logger::try_init();
     let bench = std::env::var("H2_BENCH").unwrap_or_else(|_| "all".to_string());
@@ -327,6 +512,11 @@ fn main() {
             .build()
             .unwrap();
         rt.block_on(write_contention_benchmark()).unwrap();
+        return;
+    }
+
+    if bench == "large-body" {
+        large_body_benchmark();
         return;
     }
 
@@ -372,5 +562,6 @@ fn main() {
             .build()
             .unwrap();
         rt.block_on(write_contention_benchmark()).unwrap();
+        large_body_benchmark();
     }
 }
